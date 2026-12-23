@@ -199,7 +199,7 @@ class MainActivity : Activity() {
             val feat = report[2].toInt() and 0xFF
             val fn = report[3].toInt() and 0xFF
             if (feat == 0xFF && n >= 6 && (report[3].toInt() and 0xFF) == feature &&
-                (report[4].toInt() and 0xFF) == request[3].toInt() and 0xFF) {
+                (report[4].toInt() and 0xFF) == (request[3].toInt() and 0xFF)) {
                 throw IllegalStateException("HID++ device error 0x%02X".format(report[5].toInt() and 0xFF))
             }
             if (feat == feature && fn == (request[3].toInt() and 0xFF)) {
