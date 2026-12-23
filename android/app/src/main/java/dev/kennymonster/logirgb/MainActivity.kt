@@ -21,11 +21,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.util.concurrent.Executors
 
-/**
- * Native Android USB-host implementation of the small HID++ 2.0 subset
- * needed by the wired G515 TKL. The original Go transport is Linux hidraw;
- * this implementation uses Android's public USB Host API instead.
- */
+/** Android USB-host HID++ 2.0 controller for the wired Logitech G515 TKL. */
 class MainActivity : Activity() {
     private lateinit var usbManager: UsbManager
     private lateinit var status: TextView
@@ -36,11 +32,12 @@ class MainActivity : Activity() {
     private var hidInterface: UsbInterface? = null
     private var input: UsbEndpoint? = null
     private var output: UsbEndpoint? = null
-    private var deviceIndex = 0xFF
-    private var softwareId = 0x0E
+    private val deviceIndex = 0xFF
+    private val softwareId = 0x0E
     private var rgbFeature = 0
-    private var zoneCount = 0
-    private var staticEffectIndex = -1
+    private var profileFeature = 0
+    private var clusters = emptyList<Pair<Int, Int>>()
+    private var hostControlClaimed = false
     private val permissionAction = "dev.kennymonster.logirgb.USB_PERMISSION"
 
     private val usbReceiver = object : BroadcastReceiver() {
@@ -49,9 +46,7 @@ class MainActivity : Activity() {
             val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
             if (device != null && intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
                 connectAndDiscover(device)
-            } else {
-                show("USB permission was not granted.")
-            }
+            } else show("USB permission was not granted.")
         }
     }
 
@@ -62,14 +57,20 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(28, 24, 28, 24)
         }
-        status = TextView(this).apply { textSize = 16f; text = "Connect the wired G515 TKL, then scan USB." }
+        status = TextView(this).apply {
+            textSize = 16f
+            text = "Connect the wired G515 TKL, then scan USB."
+        }
         colorInput = EditText(this).apply {
             hint = "Hex color, e.g. FF8000"
             setSingleLine(true)
             setText("FF8000")
         }
         controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(Button(this).apply { text = "Scan / connect G515"; setOnClickListener { scanDevices() } })
+        root.addView(Button(this).apply {
+            text = "Scan / connect G515"
+            setOnClickListener { scanDevices() }
+        })
         root.addView(status)
         root.addView(TextView(this).apply { text = "Custom color (RRGGBB)" })
         root.addView(colorInput)
@@ -95,8 +96,9 @@ class MainActivity : Activity() {
         }
         val g515 = devices.firstOrNull { it.vendorId == 0x046D && it.productId == 0xC358 }
         if (g515 == null) {
-            show(devices.joinToString("\n") { "%04X:%04X  %s".format(it.vendorId, it.productId, it.deviceName) } +
-                "\n\nG515 TKL not found. Expected USB ID 046D:C358.")
+            show(devices.joinToString("\n") {
+                "%04X:%04X  %s".format(it.vendorId, it.productId, it.deviceName)
+            } + "\n\nG515 TKL not found. Expected USB ID 046D:C358.")
             return
         }
         if (usbManager.hasPermission(g515)) connectAndDiscover(g515) else {
@@ -114,7 +116,7 @@ class MainActivity : Activity() {
             closeConnection()
             val opened = usbManager.openDevice(device)
             if (opened == null) {
-                show("Android found the G515 but could not open it. Try reconnecting the USB cable.")
+                show("Android found the G515 but could not open it. Reconnect the USB cable.")
                 return@execute
             }
             var chosen: UsbInterface? = null
@@ -123,90 +125,110 @@ class MainActivity : Activity() {
             for (i in 0 until device.interfaceCount) {
                 val intf = device.getInterface(i)
                 if (intf.interfaceClass != UsbConstants.USB_CLASS_HID) continue
+                var candidateIn: UsbEndpoint? = null
+                var candidateOut: UsbEndpoint? = null
                 for (j in 0 until intf.endpointCount) {
                     val ep = intf.getEndpoint(j)
                     if (ep.type == UsbConstants.USB_ENDPOINT_XFER_INT) {
-                        if (ep.direction == UsbConstants.USB_DIR_IN) inEp = ep else outEp = ep
+                        if (ep.direction == UsbConstants.USB_DIR_IN) candidateIn = ep
+                        else candidateOut = ep
                     }
                 }
-                if (inEp != null && outEp != null) { chosen = intf; break }
+                if (candidateIn != null && candidateOut != null) {
+                    chosen = intf
+                    inEp = candidateIn
+                    outEp = candidateOut
+                    break
+                }
             }
             if (chosen == null || inEp == null || outEp == null || !opened.claimInterface(chosen, true)) {
                 opened.close()
-                show("G515 detected, but Android did not expose a usable HID interrupt IN/OUT pair.\n" +
-                    "This device/adapter may require a different USB interface.")
+                show("G515 detected, but Android did not expose a usable HID interrupt IN/OUT pair.")
                 return@execute
             }
             connection = opened
             hidInterface = chosen
             input = inEp
             output = outEp
-            show("G515 connected. Discovering HID++ 2.0 RGB features…")
+            show("G515 connected. Discovering HID++ 2.0 features…")
             try {
-                val featureReply = transact(0x00, 0x00, 0x80, 0x71)
-                rgbFeature = featureReply[0].toInt() and 0xFF
-                if (rgbFeature == 0) throw IllegalStateException("Keyboard did not advertise RGBEffects (0x8071).")
-                val zones = transact(rgbFeature, 0x00, 0xFF, 0xFF, 0x00)
-                zoneCount = zones[2].toInt() and 0xFF
-                if (zoneCount < 1) throw IllegalStateException("No controllable RGB zones were reported.")
-                val zoneInfo = transact(rgbFeature, 0x00, 0x00, 0xFF, 0x00)
-                val effectCount = zoneInfo[4].toInt() and 0xFF
-                staticEffectIndex = -1
-                val effects = mutableListOf<String>()
-                for (i in 0 until effectCount) {
-                    val e = transact(rgbFeature, 0x00, 0x00, i, 0x00)
-                    val id = ((e[2].toInt() and 0xFF) shl 8) or (e[3].toInt() and 0xFF)
-                    effects.add("0x%04X".format(id))
-                    if (id == 0x0001) staticEffectIndex = i
+                rgbFeature = featureIndex(0x8071)
+                if (rgbFeature == 0) throw IllegalStateException("RGBEffects (0x8071) is not supported.")
+                val deviceInfo = transact(rgbFeature, 0, 0xFF, 0xFF, 0x00)
+                val clusterCount = deviceInfo[2].toInt() and 0xFF
+                if (clusterCount < 1) throw IllegalStateException("No RGB clusters were reported.")
+
+                val found = mutableListOf<Pair<Int, Int>>()
+                val descriptions = mutableListOf<String>()
+                for (cluster in 0 until clusterCount) {
+                    val info = transact(rgbFeature, 0, cluster, 0xFF, 0x00)
+                    val effectCount = info[3].toInt() and 0xFF
+                    var staticIndex = -1
+                    val effectNames = mutableListOf<String>()
+                    for (i in 0 until effectCount) {
+                        val effect = transact(rgbFeature, 0, cluster, i, 0x00)
+                        val effectId = ((effect[2].toInt() and 0xFF) shl 8) or
+                            (effect[3].toInt() and 0xFF)
+                        effectNames.add("0x%04X".format(effectId))
+                        if (effectId == 0x0001) staticIndex = i
+                    }
+                    if (staticIndex >= 0) found.add(cluster to staticIndex)
+                    descriptions.add("Cluster $cluster: " + effectNames.joinToString())
                 }
-                if (staticEffectIndex < 0) throw IllegalStateException("The keyboard did not list the static RGB effect.")
-                show("G515 ready! HID++ RGBEffects found. Zones: $zoneCount. Effects: ${effects.joinToString()}.")
+                if (found.isEmpty()) throw IllegalStateException("No static-color effect was listed.")
+                clusters = found
+                show("G515 ready. " + found.size + " lighting cluster(s). " + descriptions.joinToString("; "))
                 runOnUiThread { addColorButtons() }
             } catch (e: Exception) {
-                show("USB connected, but HID++ discovery failed: ${e.message}\n" +
-                    "Keep the keyboard connected directly and try Scan / connect again.")
+                show("USB connected, but HID++ discovery failed: " + e.message)
             }
         }
     }
 
-    /**
-     * HID++ long-report transaction. Request layout:
-     * 11, device-index, feature-index, function|software-id, 16 parameter bytes.
-     */
+    private fun featureIndex(featureId: Int): Int {
+        val reply = transact(0x00, 0, (featureId shr 8) and 0xFF, featureId and 0xFF)
+        return reply[0].toInt() and 0xFF
+    }
+
+    /** Long HID++ report: 11, device, feature, function|software-id, 16 data bytes. */
     @Synchronized
     private fun transact(feature: Int, function: Int, vararg params: Int): ByteArray {
         val conn = connection ?: throw IllegalStateException("USB connection is closed.")
         val inEndpoint = input ?: throw IllegalStateException("No HID IN endpoint.")
         val outEndpoint = output ?: throw IllegalStateException("No HID OUT endpoint.")
+        require(params.size <= 16) { "Too many HID++ parameters." }
         val request = ByteArray(20)
         request[0] = 0x11
         request[1] = deviceIndex.toByte()
         request[2] = feature.toByte()
         request[3] = ((function shl 4) or (softwareId and 0x0F)).toByte()
-        for (i in params.indices) {
-            if (i >= 16) throw IllegalArgumentException("Too many HID++ parameters.")
-            request[4 + i] = params[i].toByte()
-        }
+        params.forEachIndexed { index, value -> request[4 + index] = value.toByte() }
+
         val wrote = conn.bulkTransfer(outEndpoint, request, request.size, 1000)
-        if (wrote < 0) throw IllegalStateException("USB HID write failed (code $wrote).")
+        if (wrote != request.size) throw IllegalStateException("USB HID write incomplete (" + wrote + "/20 bytes).")
         val buffer = ByteArray(64)
+        val expectedFunction = request[3].toInt() and 0xFF
         val deadline = System.currentTimeMillis() + 2200
         while (System.currentTimeMillis() < deadline) {
             val n = conn.bulkTransfer(inEndpoint, buffer, buffer.size, 350)
-            if (n < 4) continue
-            val report = buffer.copyOf(n)
-            if ((report[1].toInt() and 0xFF) != deviceIndex) continue
-            val feat = report[2].toInt() and 0xFF
-            val fn = report[3].toInt() and 0xFF
-            if (feat == 0xFF && n >= 6 && (report[3].toInt() and 0xFF) == feature &&
-                (report[4].toInt() and 0xFF) == (request[3].toInt() and 0xFF)) {
-                throw IllegalStateException("HID++ device error 0x%02X".format(report[5].toInt() and 0xFF))
+            if (n < 6) continue
+            if ((buffer[0].toInt() and 0xFF) != 0x11 ||
+                (buffer[1].toInt() and 0xFF) != deviceIndex) continue
+            val responseFeature = buffer[2].toInt() and 0xFF
+            val responseFunction = buffer[3].toInt() and 0xFF
+            if (responseFeature == 0xFF && responseFunction == feature &&
+                (buffer[4].toInt() and 0xFF) == expectedFunction) {
+                throw IllegalStateException("HID++ device error 0x%02X".format(buffer[5].toInt() and 0xFF))
             }
-            if (feat == feature && fn == (request[3].toInt() and 0xFF)) {
-                return ByteArray(16).also { System.arraycopy(report, 4, it, 0, minOf(16, n - 4)) }
+            if (responseFeature == feature && responseFunction == expectedFunction) {
+                return ByteArray(16).also {
+                    System.arraycopy(buffer, 4, it, 0, minOf(16, n - 4))
+                }
             }
         }
-        throw IllegalStateException("Timed out waiting for HID++ reply (feature 0x%02X, function %d).".format(feature, function))
+        throw IllegalStateException(
+            "Timed out waiting for HID++ reply (feature 0x%02X, function %d).".format(feature, function)
+        )
     }
 
     private fun addColorButtons() {
@@ -235,23 +257,36 @@ class MainActivity : Activity() {
         applyStaticColor(color.toInt())
     }
 
+    private fun claimHostLightingControl() {
+        if (hostControlClaimed) return
+        profileFeature = featureIndex(0x8101)
+        if (profileFeature != 0) {
+            // G515 profile-management host mode, followed by RGBEffects software control.
+            transact(profileFeature, 6, 5)
+        }
+        transact(rgbFeature, 5, 1, 3, 4)
+        hostControlClaimed = true
+    }
+
     private fun applyStaticColor(color: Int) {
         worker.execute {
             try {
-                if (connection == null || rgbFeature == 0 || staticEffectIndex < 0) {
+                if (connection == null || rgbFeature == 0 || clusters.isEmpty()) {
                     throw IllegalStateException("Connect the G515 first.")
                 }
-                // G515 RGBEffects SetZoneEffect: zone, effect index, 10-byte
-                // parameter block, persistence/host flag. The static effect
-                // stores RGB in bytes 0..2 and expects byte 3 = 0x02.
-                for (zone in 0 until zoneCount) {
-                    transact(rgbFeature, 0x01, zone, staticEffectIndex,
+                claimHostLightingControl()
+                for ((cluster, effectIndex) in clusters) {
+                    // Set effect: cluster, ordinal, ten-byte parameter block, persistence.
+                    // Static RGB is R,G,B,0x02 followed by six reserved zero bytes.
+                    transact(
+                        rgbFeature, 1, cluster, effectIndex,
                         (color shr 16) and 0xFF, (color shr 8) and 0xFF, color and 0xFF,
-                        0x02, 0, 0, 0, 0, 0, 0x01)
+                        0x02, 0, 0, 0, 0, 0, 0x01
+                    )
                 }
-                show("Applied #${"%06X".format(color)} to all $zoneCount G515 lighting zone(s).")
+                show("Applied #" + "%06X".format(color) + " to " + clusters.size + " G515 lighting cluster(s).")
             } catch (e: Exception) {
-                show("Could not change lighting: ${e.message}")
+                show("Could not change lighting: " + e.message)
             }
         }
     }
@@ -263,18 +298,19 @@ class MainActivity : Activity() {
                 hidInterface?.let { old.releaseInterface(it) }
                 old.close()
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) { }
         connection = null
         hidInterface = null
         input = null
         output = null
         rgbFeature = 0
-        zoneCount = 0
-        staticEffectIndex = -1
+        profileFeature = 0
+        clusters = emptyList()
+        hostControlClaimed = false
     }
 
     override fun onDestroy() {
-        try { unregisterReceiver(usbReceiver) } catch (_: IllegalArgumentException) {}
+        try { unregisterReceiver(usbReceiver) } catch (_: IllegalArgumentException) { }
         worker.execute { closeConnection() }
         worker.shutdown()
         super.onDestroy()
